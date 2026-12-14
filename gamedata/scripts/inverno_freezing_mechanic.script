@@ -1,0 +1,612 @@
+-- =======================================================================================
+-- PLATFORM: S.T.A.L.K.E.R. ANOMALY / GAMMA
+-- ADDON: PROJECT INVERNO - CENTRALIZED WINTER ADDON
+-- AUTHOR: FabioConte
+-- OPTIMIZED: Persistent HUD state on load/transition, removed tree_amp, 40.0 wind divisor.
+-- =======================================================================================
+
+CONFIG = {
+    UPDATE_INTERVAL      = 1.0,    
+    FREEZE_RATE_BASE     = 0.0005,  
+    WIND_EFFECT_MAX      = 0.008,  
+    HEAT_RATE_CAMPFIRE   = 0.0055, 
+    HEAT_RATE_INDOORS    = 0.0075, 
+    CAMPFIRE_RADIUS      = 2.0,    
+    CAMPFIRE_MAX_HEAT_C  = 10.0,   
+    THRESH_BLACKOUT      = 0.35,   
+    THRESH_STAMINA       = 0.20,   
+    THRESH_FATIGUE       = 0.25,   
+    THRESH_HEALTH        = 0.40,   
+    THRESH_ITEM_FREEZE   = 0.25,   
+    STAMINA_DRAIN        = 0.015,  
+    FATIGUE_INCREASE     = 0.003,  
+    HEALTH_DAMAGE        = 0.005,  
+    TEMP_MIN_POSSIBLE    = -28,     
+    TEMP_MAX_POSSIBLE    = 5,      
+    TEMP_VARIATION_DAY   = 10,       
+    WARMING_DRINKS = {
+        ["vodka"] = 0.15, ["vodka2"] = 0.20, ["vodka_quality"] = 0.22, 
+        ["brewed_coffee"] = 0.10, ["drink_crow"] = 0.15, ["bottle_metal"] = 0.08, ["tea"] = 0.25, 
+    },
+    FREEZING_MAP = {
+        ["mineral_water"]    = "frozen_miniral_water", 
+        ["bottle_metal"]     = "frozen_bottle_metal",
+        ["flask"]            = "frozen_flask",
+        ["water_drink"]      = "frozen_water_drink",
+        ["beer"]             = "frozen_beer",
+    },
+    MUTANT_INSULATION = {
+        ["mutant_part_dog_skin"]          = 0.015,
+        ["mutant_part_pseudodog_skin"]    = 0.025,
+        ["mutant_part_snork_skin"]        = 0.020,
+        ["mutant_part_flesh_skin"]        = 0.030,
+        ["mutant_part_boar_skin"]         = 0.035,
+        ["hide_lurker"]                   = 0.035,
+        ["mutant_part_bloodsucker_skin"]  = 0.045,
+        ["mutant_part_chimera_skin"]      = 0.060,
+        ["mutant_part_pseudogiant_skin"]  = 0.080,
+    },
+    FROST_OVERLAY_TEXTURE = [[ui\frostbite]], 
+}
+
+freeze_level = 0.0  
+alcohol_warmth_buffer = 0.0 
+heating_pad_active_time = 0   
+heating_pad_power = 0.0015    
+inverno_hud_visible = true
+current_temperature_c = -10.0 
+hud_displayed_temp_c  = -10.0 
+hud_alpha_current = 255
+local last_fade_time = 0
+base_day_temp = nil     
+current_day_num = -1    
+local last_update_time = 0
+local last_ui_time = 0
+local last_damage_tick_time = 0
+item_freeze_progress = {} 
+item_melt_progress = {}  
+local last_item_check_time = 0
+
+cached_wind_speed = 0.0
+current_displayed_wind = nil
+
+wipe_clean_factor = 1.0
+wipe_cooldown_end_tg = 0
+is_wiping_active = false
+saved_cooldown_remaining = 0
+local last_weather_preset = ""
+local weather_ini_cache = nil
+function get_realtime_weather_params()
+    local cur_weather = level.get_weather()
+    if not cur_weather then return 1.0 end
+
+    local current_hour = level.get_time_hours()
+    if not current_hour then return 1.0 end
+    
+    local hour_key = string.format("%02d:00:00", current_hour)
+
+    if cur_weather ~= last_weather_preset or not weather_ini_cache then
+        last_weather_preset = cur_weather
+        local config_path = "environment\\weathers\\" .. cur_weather .. ".ltx"
+        
+        if ini_sys:section_exist(hour_key) and ini_sys:line_exist(hour_key, "wind_velocity") then
+            weather_ini_cache = ini_sys
+        else
+            weather_ini_cache = ini_file(config_path)
+        end
+    end
+
+    if not weather_ini_cache then return 1.0 end
+
+    local section = hour_key
+    if not weather_ini_cache:section_exist(section) then
+        section = nil
+        for i = 0, 23 do
+            local fallback_section = string.format("%02d:00:00", i)
+            if weather_ini_cache:section_exist(fallback_section) then
+                section = fallback_section
+                break
+            end
+        end
+    end
+
+    if not section then return 1.0 end
+
+    local wind_velocity = 1.0
+    if weather_ini_cache:line_exist(section, "wind_velocity") then
+        wind_velocity = weather_ini_cache:r_float(section, "wind_velocity") or 1.0
+    end
+
+    return wind_velocity
+end
+
+function update_ambient_temperature()
+    local days = level.get_time_days()
+    local hours = level.get_time_hours()
+    local minutes = level.get_time_minutes()
+    if not days or not hours or not minutes then return end
+    local current_time_float = hours + (minutes / 60)
+    if base_day_temp == nil or days ~= current_day_num then
+        current_day_num = days
+        math.randomseed(time_global() + days)
+        base_day_temp = math.random(CONFIG.TEMP_MIN_POSSIBLE, CONFIG.TEMP_MAX_POSSIBLE)
+    end
+    local time_factor = math.cos(((current_time_float - 14) / 24) * 2 * math.pi)
+    current_temperature_c = base_day_temp - (CONFIG.TEMP_VARIATION_DAY * 0.5) + (time_factor * (CONFIG.TEMP_VARIATION_DAY * 0.5))
+    current_temperature_c = math.floor(current_temperature_c * 10 + 0.5) / 10
+end
+function is_actor_indoors()
+    if level.outdoor and level.outdoor() == 0 then return true end
+    local lname = level.name()
+    if lname == "jupiter_underground" or lname == "labx8" or lname == "l03u_agr_underground" or lname == "l04u_labx18" or lname == "l12u_control_monolith" or lname == "l10u_bunker" then return true end
+    
+    if db.actor and db.actor_inside_zones then
+        for zone_name, _ in pairs(db.actor_inside_zones) do
+            if zone_name then
+                local name_lower = string.lower(zone_name)
+                if string.find(name_lower, "bunker") or string.find(name_lower, "surge_hide") or string.find(name_lower, "trader") then
+                    return true
+                end
+            end
+        end
+    end
+    
+    local actor = db.actor
+    if actor then
+        local pos = actor:position()
+        if lname == "l01_escape" and pos:distance_to_sqr(vector():set(-211.7, -22.4, -130.6)) < 1600 then return true end
+        if lname == "l02_yantar" and pos:distance_to_sqr(vector():set(31.5, -11.5, -273.5)) < 1200 then return true end
+        if level.high_cover_fraction and level.high_cover_fraction(pos) > 0.12 then return true end
+    end
+    if Inverno_snowfall_system and Inverno_snowfall_system.is_inside then return true end
+    return false
+end
+
+function calculate_target_temperature()
+    local near_fire, fire_dist = get_campfire_proximity_data()
+    if near_fire then
+        local max_radius, max_heat, is_inside = CONFIG.CAMPFIRE_RADIUS, CONFIG.CAMPFIRE_MAX_HEAT_C, is_actor_indoors()
+        if not is_inside and Inverno_snowfall_system then
+            local w_state = Inverno_snowfall_system.current_weather_state or 1
+            if w_state >= 4 then max_radius, max_heat = max_radius * 0.55, max_heat * 0.40
+            elseif w_state == 3 then max_radius, max_heat = max_radius * 0.80, max_heat * 0.75 end
+        end
+        return math.max(current_temperature_c, max_heat * ((max_radius - fire_dist) / max_radius))
+    end
+    
+    if is_actor_indoors() then
+        local lname = level.name()
+        if db.actor and db.actor_inside_zones then
+            for zone_name, _ in pairs(db.actor_inside_zones) do
+                if zone_name then
+                    local name_lower = string.lower(zone_name)
+                    if string.find(name_lower, "bunker") or string.find(name_lower, "trader") or string.find(name_lower, "sugar") then
+                        return 21.0
+                    end
+                end
+            end
+        end
+        if lname == "jupiter_underground" or lname == "labx8" or lname == "l03u_agr_underground" or lname == "l04u_labx18" or lname == "l12u_control_monolith" or lname == "l10u_bunker" or lname == "l02_yantar" or lname == "l01_escape" then
+            return 19.5
+        end
+        return 9.0
+    end
+    return current_temperature_c
+end
+function actor_on_update()
+    local tg, actor = time_global(), db.actor
+    if not actor or not actor:alive() then 
+        if native_temp_text then native_temp_text:Show(false) end
+        if native_frost_text then native_frost_text:Show(false) end
+        if native_wind_text then native_wind_text:Show(false) end
+        if native_snow_text then native_snow_text:Show(false) end
+        if native_frost_overlay then native_frost_overlay:Show(false) end
+        return 
+    end
+    if project_inverno_mcm and project_inverno_mcm.get_config("enable_inverno_mechanics") == false then 
+        freeze_level = 0.0 
+        heating_pad_active_time = 0 
+        if native_frost_overlay then native_frost_overlay:Show(false) end
+    end
+    update_ambient_temperature()
+    
+    local current_trend = "neutral"
+    if freeze_level > 0.001 then
+        current_trend = "freezing"
+    end
+    
+    if tg > last_ui_time + 16 then last_ui_time = tg pcall(update_universal_hud_metrics, current_trend) end
+    if (tg < last_update_time + 1000) then return end
+    last_update_time = tg
+    if project_inverno_mcm and project_inverno_mcm.get_config("enable_inverno_mechanics") == false then return end
+    
+    local indoors = is_actor_indoors()
+    local target_temp = calculate_target_temperature()
+    if hud_displayed_temp_c < target_temp then hud_displayed_temp_c = math.min(target_temp, hud_displayed_temp_c + 1.0) elseif hud_displayed_temp_c > target_temp then hud_displayed_temp_c = math.max(target_temp, hud_displayed_temp_c - 1.0) end
+    local near_fire, _ = get_campfire_proximity_data()
+    local change = 0.0
+    if near_fire then 
+        change = -CONFIG.HEAT_RATE_CAMPFIRE 
+        cached_wind_speed = 0.0
+    elseif target_temp >= 5.0 or hud_displayed_temp_c >= 5.0 then 
+        change = -CONFIG.HEAT_RATE_INDOORS 
+        cached_wind_speed = 0.0
+    elseif indoors then
+        change = -CONFIG.HEAT_RATE_INDOORS
+        cached_wind_speed = 0.0
+    else 
+        local raw_wind_vel = get_realtime_weather_params()
+        cached_wind_speed = math.min(raw_wind_vel / 40.0, 15.0)
+        
+        if raw_wind_vel <= 0.001 then
+            cached_wind_speed = 0.1 + (math.random(0, 4) / 10)
+        end
+
+        if current_temperature_c <= -10.0 then
+            local frost_severity = math.abs(current_temperature_c - (-10.0)) / 10.0
+            local wind_calc = math.min(cached_wind_speed * 0.02, 1.0) * CONFIG.WIND_EFFECT_MAX
+            change = ((CONFIG.FREEZE_RATE_BASE * frost_severity) + wind_calc) * get_outfit_insulation()
+        else
+            change = -0.0005
+        end
+    end
+    
+    if alcohol_warmth_buffer > 0 then change = change - 0.01 alcohol_warmth_buffer = math.max(0, alcohol_warmth_buffer - 0.01) end
+    if heating_pad_active_time and heating_pad_active_time > 0 then 
+        change, heating_pad_active_time, actor.power = change - heating_pad_power, heating_pad_active_time - 1, 1.0 
+        if actor.health < 1.0 then actor.health = math.min(1.0, actor.health + 0.002) end
+        if _G.ars_sleep_manager then ars_sleep_manager.increase_fatigue(-0.005) end
+    end
+    
+    freeze_level = clamp(freeze_level + change, 0.0, 1.0)
+    apply_debuffs(actor) process_inventory_liquids(near_fire) process_silent_frost_damage(tg, actor, freeze_level)
+end
+function get_outfit_insulation()
+    local actor = db.actor
+    if not actor then return 1.0 end
+    local calculated_cold_resistance = 0.0
+    
+    local outfit = actor:item_in_slot(7)
+    if outfit and outfit:cast_CustomOutfit() then
+        local sec_lower = string.lower(outfit:section())
+        local base_armor_chem = ini_sys:r_float_ex(outfit:section(), "chemical_burn_protection") or 0.0
+        local weight_multiplier = 15.0
+        local inv_weight = ini_sys:r_float_ex(outfit:section(), "inv_weight") or 10.0
+        
+        if base_armor_chem < 0.001 then base_armor_chem = 0.005 end
+        if inv_weight >= 20.0 or string.find(sec_lower, "nosorog") or string.find(sec_lower, "exo") or string.find(sec_lower, "exolight") or string.find(sec_lower, "heavy") then
+            weight_multiplier = 110.0
+        elseif string.find(sec_lower, "seva") or string.find(sec_lower, "scientific") or string.find(sec_lower, "ecolog") then
+            weight_multiplier = 45.0
+        end
+        calculated_cold_resistance = calculated_cold_resistance + (base_armor_chem * weight_multiplier * outfit:condition())
+    end
+    local helmet = actor:item_in_slot(12)
+    if helmet and helmet:cast_Helmet() then
+        local sec_lower = string.lower(helmet:section())
+        local base_helm_chem = ini_sys:r_float_ex(helmet:section(), "chemical_burn_protection") or 0.0
+        local helm_multiplier = 12.0
+        
+        if base_helm_chem < 0.001 then base_helm_chem = 0.003 end
+        if string.find(sec_lower, "heavy") or string.find(sec_lower, "protective") or string.find(sec_lower, "exo") then
+            helm_multiplier = 40.0
+        end
+        calculated_cold_resistance = calculated_cold_resistance + (base_helm_chem * helm_multiplier * helmet:condition())
+    end
+    
+    local mutant_bonus = 0.0
+    actor:iterate_inventory(function(dummy, item)
+        if item then
+            local section = item:section()
+            if CONFIG.MUTANT_INSULATION[section] then
+                local cond = item:condition() or 1.0
+                mutant_bonus = mutant_bonus + (CONFIG.MUTANT_INSULATION[section] * cond)
+            end
+        end
+    end, nil)
+    
+    if mutant_bonus > 0.45 then mutant_bonus = 0.45 end
+    
+    local final_insulation = 1.0 - clamp((calculated_cold_resistance * 0.01) + mutant_bonus, 0.0, 0.92)
+    return final_insulation
+end
+
+function get_campfire_proximity_data()
+    local actor = db.actor
+    if not actor or not bind_campfire or not bind_campfire.campfires_all then return false, 0 end
+    local actor_pos, max_radius, is_inside = actor:position(), CONFIG.CAMPFIRE_RADIUS, is_actor_indoors()
+    if not is_inside and Inverno_snowfall_system then
+        local w_state = Inverno_snowfall_system.current_weather_state or 1
+        if w_state >= 4 then max_radius = max_radius * 0.55
+        elseif w_state == 3 then max_radius = max_radius * 0.80 end
+    end
+    local nearest_dist, found = max_radius, false
+    for id, binder in pairs(bind_campfire.campfires_all) do
+        if binder and binder.campfire and binder.campfire:is_on() and binder.object then
+            local dist = binder.object:position():distance_to(actor_pos)
+            if dist <= nearest_dist then nearest_dist = dist found = true end
+        end
+    end
+    return found, nearest_dist
+end
+
+function is_near_campfire() local near, _ = get_campfire_proximity_data() return near end
+function process_silent_frost_damage(tg, actor, freeze_val)
+    if project_inverno_mcm and project_inverno_mcm.get_config("enable_inverno_mechanics") == false or freeze_val < CONFIG.THRESH_HEALTH then return end
+    if tg < last_damage_tick_time + 1000 then return end 
+    last_damage_tick_time = tg
+    local calculated_damage = CONFIG.HEALTH_DAMAGE * ((freeze_val - CONFIG.THRESH_HEALTH) / (1.0 - CONFIG.THRESH_HEALTH))
+    if calculated_damage > 0.001 then
+        if zzz_efth_hit or zzz_efth_conditions then
+            local eft_limb = math.random(1, 7)
+            if zzz_efth_hit and zzz_efth_hit.inflict_damage then zzz_efth_hit.inflict_damage("burn", calculated_damage * 10, eft_limb, true)
+            elseif zzz_efth_conditions and zzz_efth_conditions.damage_limb then zzz_efth_conditions.damage_limb(eft_limb, calculated_damage * 10)
+            else actor.health = math.max(0, actor.health - calculated_damage) end
+        else
+            local h = hit()
+            h.type, h.power, h.impulse, h.draftsman, h.direction, h.boneID = hit.chemical_burn, calculated_damage, 0, actor, vector():set(0, -1, 0), "bip01_pelvis"
+            actor:hit(h)
+        end
+    end
+end
+
+function apply_debuffs(actor)
+    if project_inverno_mcm and project_inverno_mcm.get_config("enable_inverno_mechanics") == false then return end
+    if freeze_level >= CONFIG.THRESH_STAMINA and (not heating_pad_active_time or heating_pad_active_time <= 0) then actor.power = math.max(0, actor.power - (CONFIG.STAMINA_DRAIN * ((freeze_level - CONFIG.THRESH_STAMINA) / (1.0 - CONFIG.THRESH_STAMINA)))) end
+    if freeze_level >= CONFIG.THRESH_FATIGUE and _G.ars_sleep_manager then ars_sleep_manager.increase_fatigue(CONFIG.FATIGUE_INCREASE * ((freeze_level - CONFIG.THRESH_FATIGUE) / (1.0 - CONFIG.THRESH_FATIGUE))) end
+end
+
+function process_inventory_liquids(near_campfire)
+    local actor = db.actor
+    if not actor then return end
+    local tg = time_global()
+    if (tg < last_item_check_time + 1000) then return end
+    last_item_check_time = tg
+    if project_inverno_mcm and project_inverno_mcm.get_config("enable_inverno_mechanics") == false then return end
+    local actor_id, sim = actor:id(), alife()
+    if not sim then return end
+    local items_to_remove, items_to_create = {}, {}
+    actor:iterate_inventory(function(dummy, item)
+        if not item then return end
+        local sec, id = item:section(), item:id()
+        if near_campfire then
+            for liquid, ice in pairs(CONFIG.FREEZING_MAP) do
+                if sec == ice then
+                    item_melt_progress[id] = (item_melt_progress[id] or 0) + 1
+                    if item_melt_progress[id] >= 180 and ini_sys:section_exist(liquid) then items_to_remove[id] = true table.insert(items_to_create, liquid) end
+                    return 
+                end
+            end
+        elseif freeze_level >= CONFIG.THRESH_ITEM_FREEZE then
+            local frozen_sec = CONFIG.FREEZING_MAP[sec]
+            if frozen_sec then
+                item_freeze_progress[id] = (item_freeze_progress[id] or 0) + 1
+                if item_freeze_progress[id] >= 300 and math.random(1, 100) <= 35 and ini_sys:section_exist(frozen_sec) then items_to_remove[id] = true table.insert(items_to_create, frozen_sec) item_freeze_progress[id] = nil end
+            end
+        end
+    end, nil)
+    for id, _ in pairs(items_to_remove) do local se_item = sim:object(id) if se_item then sim:release(se_item, true) end end
+    for _, sec in ipairs(items_to_create) do sim:create(sec, actor:position(), actor:level_vertex_id(), actor:game_vertex_id(), actor_id) end
+end
+function actor_on_item_before_use(item, flags)
+    if not item or not flags or (project_inverno_mcm and project_inverno_mcm.get_config("enable_inverno_mechanics") == false) then return end
+    local sec, tg = item:section(), time_global()
+    if sec == "stim_tmh4" and heating_pad_active_time and heating_pad_active_time > 0 then
+        flags.ret_value = false 
+        db.actor:give_game_news("Project INVERNO", game.translate_string("st_stim_tmh4_already_active"), "", 0, 3000, 0)
+        return
+    end
+    for liquid_sec, ice_sec in pairs(CONFIG.FREEZING_MAP) do
+        if sec == ice_sec then 
+            flags.ret_value = false
+            db.actor:give_game_news("Project INVERNO", "Liquid is frozen solid! It must be thawed near a warm campfire before use.", "", 0, 3000, 0)
+            return
+        end
+    end
+end
+
+function actor_on_item_use(item)
+    if not item or (project_inverno_mcm and project_inverno_mcm.get_config("enable_inverno_mechanics") == false) then return end
+    local sec = item:section()
+    if sec == "stim_tmh4" then
+        heating_pad_active_time = 600
+        if _G.ars_sleep_manager then ars_sleep_manager.increase_fatigue(-0.25) end
+        db.actor:give_game_news("Project INVERNO", game.translate_string("st_stim_tmh4_activated"), "", 0, 3000, 0)
+        return
+    end
+    if CONFIG.WARMING_DRINKS[sec] then alcohol_warmth_buffer = alcohol_warmth_buffer + CONFIG.WARMING_DRINKS[sec] end
+end
+
+local native_frost_overlay = nil
+local native_temp_text = nil
+local native_wind_text = nil
+local native_frost_text = nil
+local native_snow_text = nil
+local last_notification_tg = 0
+local hud_toggle_sound = nil
+
+local status, res = pcall(function() return sound_object([[interface\beep]]) end)
+if status then hud_toggle_sound = res end
+local snow_hud_timer = 0
+function update_universal_hud_metrics(current_trend)
+    local hud = get_hud()
+    if not hud then return end
+    local inverno_enabled = project_inverno_mcm and project_inverno_mcm.get_config("enable_inverno_mechanics")
+    local overlay_enabled = project_inverno_mcm and project_inverno_mcm.get_config("enable_frost_overlay")
+    local tg = time_global()
+    local delta = tg - last_fade_time
+    last_fade_time = tg
+    if delta > 100 then delta = 16 end
+    
+    if saved_cooldown_remaining > 0 then
+        wipe_cooldown_end_tg = tg + saved_cooldown_remaining
+        saved_cooldown_remaining = 0
+    end
+
+    if not native_frost_overlay then
+        native_frost_overlay = CUIStatic()
+        native_frost_overlay:SetWndRect(Frect():set(0, 0, 1024, 768))
+        native_frost_overlay:InitTexture(CONFIG.FROST_OVERLAY_TEXTURE)
+        native_frost_overlay:SetStretchTexture(true)
+        hud:AddDialogToRender(native_frost_overlay)
+    end
+
+    if is_wiping_active then
+        wipe_clean_factor = math.max(0.0, wipe_clean_factor - (delta * 0.001))
+        if tg > wipe_cooldown_end_tg then is_wiping_active = false end
+    else
+        if tg < wipe_cooldown_end_tg then wipe_clean_factor = 0.0
+        else
+            if wipe_clean_factor < 1.0 then wipe_clean_factor = math.min(1.0, wipe_clean_factor + (delta * 0.00005)) end
+        end
+    end
+
+    if main_hud_shown() and inverno_enabled ~= false and overlay_enabled ~= false and inverno_hud_visible and freeze_level > CONFIG.THRESH_ITEM_FREEZE and wipe_clean_factor > 0 then
+        native_frost_overlay:Show(true)
+        local frost_factor = (freeze_level - CONFIG.THRESH_ITEM_FREEZE) / (1.0 - CONFIG.THRESH_ITEM_FREEZE)
+        local overlay_alpha = math.floor(frost_factor * 220 * wipe_clean_factor)
+        native_frost_overlay:SetTextureColor(GetARGB(overlay_alpha, 255, 255, 255))
+    else
+        native_frost_overlay:Show(false)
+    end
+
+    local target_alpha = 0
+    if main_hud_shown() and inverno_enabled ~= false and inverno_hud_visible then target_alpha = 255 end
+    if hud_alpha_current < target_alpha then hud_alpha_current = math.min(target_alpha, hud_alpha_current + math.ceil(delta * 0.6))
+    elseif hud_alpha_current > target_alpha then hud_alpha_current = math.max(target_alpha, hud_alpha_current - math.ceil(delta * 0.6)) end
+    
+    if hud_alpha_current <= 0 or not inverno_hud_visible then
+        if native_temp_text then native_temp_text:Show(false) end
+        if native_frost_text then native_frost_text:Show(false) end
+        if native_wind_text then native_wind_text:Show(false) end
+        if native_snow_text then native_snow_text:Show(false) end
+        return
+    end
+    
+    if not native_temp_text then native_temp_text = CUIStatic() native_temp_text:SetWndRect(Frect():set(25, 435, 150, 10)) hud:AddDialogToRender(native_temp_text) end
+    native_temp_text:Show(true)
+    local control = native_temp_text:TextControl()
+    if control then
+        local display_c = math.floor(hud_displayed_temp_c + 0.5)
+        local text_to_show = string.format("%+dC / %dF", display_c, math.floor(((hud_displayed_temp_c * 9 / 5) + 32) + 0.5))
+        control:SetText(text_to_show)
+        if display_c >= 10 then control:SetTextColor(GetARGB(hud_alpha_current, 255, 160, 30)) else control:SetTextColor(GetARGB(hud_alpha_current, 180, 220, 255)) end
+    end
+    
+    if not native_wind_text then native_wind_text = CUIStatic() native_wind_text:SetWndRect(Frect():set(25, 450, 100, 10)) hud:AddDialogToRender(native_wind_text) end
+    native_wind_text:Show(true)
+    local wind_control = native_wind_text:TextControl()
+    if wind_control then
+        if not current_displayed_wind then current_displayed_wind = cached_wind_speed end
+        current_displayed_wind = current_displayed_wind + (cached_wind_speed - current_displayed_wind) * 0.05
+        local wind_text_to_show = string.format("WIND: %.0f m/s", current_displayed_wind)
+        wind_control:SetText(wind_text_to_show)
+        if current_displayed_wind >= 8.0 then wind_control:SetTextColor(GetARGB(hud_alpha_current, 255, 70, 70))
+        elseif current_displayed_wind >= 4.0 then wind_control:SetTextColor(GetARGB(hud_alpha_current, 240, 190, 40))
+        else wind_control:SetTextColor(GetARGB(hud_alpha_current, 200, 220, 200)) end
+    end
+    
+    if not native_frost_text then native_frost_text = CUIStatic() native_frost_text:SetWndRect(Frect():set(25, 465, 180, 10)) hud:AddDialogToRender(native_frost_text) end
+    local frost_control = native_frost_text:TextControl()
+    if frost_control then
+        if freeze_level >= 0.20 or (heating_pad_active_time and heating_pad_active_time > 0) then
+            native_frost_text:Show(true)
+            local status_string = "FROSTBITE"
+            local r, g, b = 240, 210, 50
+            if freeze_level >= 0.55 then r, g, b = 255, 50, 50
+            elseif freeze_level >= 0.40 then r, g, b = 255, 120, 30 end
+            if heating_pad_active_time and heating_pad_active_time > 0 then status_string = status_string .. " [STIM]" r, g, b = 100, 220, 255 end
+            if current_trend == "freezing" then status_string = status_string .. " +"
+            elseif current_trend == "warming" then status_string = status_string .. " -" end
+            frost_control:SetText(status_string)
+            frost_control:SetTextColor(GetARGB(hud_alpha_current, r, g, b))
+        else
+            native_frost_text:Show(false)
+        end
+    end
+
+    if not native_snow_text then 
+        native_snow_text = CUIStatic() 
+        native_snow_text:SetWndRect(Frect():set(25, 480, 250, 10)) 
+        hud:AddDialogToRender(native_snow_text) end
+    
+    local snow_control = native_snow_text:TextControl()
+    if snow_control and Inverno_snowfall_system and Inverno_snowfall_system.get_current_weather_hud_text then
+        if main_hud_shown() and inverno_enabled ~= false and inverno_hud_visible and tg < snow_hud_timer then
+            native_snow_text:Show(true)
+            local snow_txt = Inverno_snowfall_system.get_current_weather_hud_text()
+            snow_control:SetText(snow_txt)
+            
+            local time_left = snow_hud_timer - tg
+            local snow_alpha = hud_alpha_current
+            if time_left < 1000 then
+                snow_alpha = math.floor((time_left / 1000) * hud_alpha_current)
+            end
+            snow_alpha = clamp(snow_alpha, 0, 255)
+            snow_control:SetTextColor(GetARGB(snow_alpha, 200, 235, 255))
+        else
+            native_snow_text:Show(false)
+        end
+    end
+end
+
+function on_key_press(key)
+    local tg = time_global()
+    local w_bind_key = project_inverno_mcm and project_inverno_mcm.get_config("weather_toggle_key") or 60
+    if key == w_bind_key and db.actor and db.actor:alive() and not (level.main_input_receiver and level.main_input_receiver()) then
+        if Inverno_snowfall_system and Inverno_snowfall_system.toggle_next_weather_state then
+            Inverno_snowfall_system.toggle_next_weather_state()
+            snow_hud_timer = tg + 5000
+            pcall(update_universal_hud_metrics, "neutral")
+        end
+    end
+
+    if key == 20 and db.actor and db.actor:alive() and not (level.main_input_receiver and level.main_input_receiver()) then
+        is_wiping_active = true
+        wipe_clean_factor = 1.0
+        local random_cooldown_ms = math.random(180, 300) * 1000
+        wipe_cooldown_end_tg = tg + random_cooldown_ms
+    end
+    local bind_key = project_inverno_mcm and project_inverno_mcm.get_config("hud_toggle_key") or 37
+    if key == bind_key and db.actor and db.actor:alive() and not (level.main_input_receiver and level.main_input_receiver()) then
+        inverno_hud_visible = not inverno_hud_visible
+        if hud_toggle_sound then
+            if hud_toggle_sound:playing() then hud_toggle_sound:stop() end
+            hud_toggle_sound:play(db.actor, 0, sound_object.s2d)
+        end
+    end
+end
+
+function save_state(m_data)
+    m_data.inverno_freeze_level = freeze_level
+    m_data.inverno_heating_pad_active_time = heating_pad_active_time
+    m_data.inverno_alcohol_warmth_buffer = alcohol_warmth_buffer
+    m_data.inverno_wipe_clean_factor = wipe_clean_factor
+    m_data.inverno_is_wiping_active = is_wiping_active
+    m_data.inverno_current_temperature_c = current_temperature_c
+    m_data.inverno_hud_displayed_temp_c = hud_displayed_temp_c
+    m_data.inverno_hud_visible = inverno_hud_visible
+    local tg = time_global()
+    if wipe_cooldown_end_tg > tg then m_data.inverno_wipe_cooldown_remaining = wipe_cooldown_end_tg - tg else m_data.inverno_wipe_cooldown_remaining = 0 end
+end
+
+function load_state(m_data)
+    freeze_level = m_data.inverno_freeze_level or 0.0
+    heating_pad_active_time = m_data.inverno_heating_pad_active_time or 0
+    alcohol_warmth_buffer = m_data.inverno_alcohol_warmth_buffer or 0.0
+    wipe_clean_factor = m_data.inverno_wipe_clean_factor or 1.0
+    is_wiping_active = m_data.inverno_is_wiping_active or false
+    current_temperature_c = m_data.inverno_current_temperature_c or -10.0
+    hud_displayed_temp_c = m_data.inverno_hud_displayed_temp_c or -10.0
+    inverno_hud_visible = m_data.inverno_hud_visible ~= false
+    saved_cooldown_remaining = m_data.inverno_wipe_cooldown_remaining or 0
+end
+
+function on_game_start()
+    RegisterScriptCallback("actor_on_update", actor_on_update)
+    RegisterScriptCallback("actor_on_item_before_use", actor_on_item_before_use)
+    RegisterScriptCallback("actor_on_item_use", actor_on_item_use)
+    RegisterScriptCallback("on_key_press", on_key_press)
+    RegisterScriptCallback("save_state", save_state)
+    RegisterScriptCallback("load_state", load_state)
+end
