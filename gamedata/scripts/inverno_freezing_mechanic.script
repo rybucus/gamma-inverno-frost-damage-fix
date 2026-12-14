@@ -345,6 +345,10 @@ function process_silent_frost_damage(tg, actor, freeze_val)
         else
             local h = hit()
             h.type, h.power, h.impulse, h.draftsman, h.direction, h.boneID = hit.chemical_burn, calculated_damage, 0, actor, vector():set(0, -1, 0), "bip01_pelvis"
+            local balancer = grok_actor_damage_balancer
+            if balancer and balancer.mark_inverno_frost_hit then
+                balancer.mark_inverno_frost_hit(h)
+            end
             actor:hit(h)
         end
     end

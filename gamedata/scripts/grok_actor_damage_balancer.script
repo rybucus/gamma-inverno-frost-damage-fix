@@ -25,6 +25,11 @@ local math_ceil = math.ceil
 local math_floor = math.floor
 local string_gsub   = string.gsub
 local char_ini = ini_file("item_upgrades.ltx")
+local inverno_frost_weapon_id = 65535
+
+function mark_inverno_frost_hit(s_hit)
+	s_hit.weapon_id = inverno_frost_weapon_id
+end
 
 local vanilla_diff = {
 	[1] = "gd_novice",
@@ -667,7 +672,7 @@ function get_outfit_durability_upgrades_increase(obj)
 end
 
 
-function shit_booster(shit, bone_id, k_ap)
+function shit_booster(shit, bone_id, k_ap, skip_equipment_wear)
 	local actor = db.actor
 	--printf("/// Actor got hit - Grok damage balancer")
 
@@ -771,6 +776,10 @@ function shit_booster(shit, bone_id, k_ap)
 
 	previous_hitbox = bone_id
 
+	if skip_equipment_wear then
+		return
+	end
+
 	if elemental == 1 then
 		helmet = actor:item_in_slot(12)
         if helmet then
@@ -822,7 +831,7 @@ local delay = 85
 local delay_mine = 10
 
 
-function elemental_damage(draftman_sec, shit, bone_id, flags)
+function elemental_damage(draftman_sec, shit, bone_id, flags, skip_equipment_wear)
 	tg = time_global()
 	if string.find(draftman_sec,"field") then
 		if trigger_field == 0 then
@@ -831,7 +840,7 @@ function elemental_damage(draftman_sec, shit, bone_id, flags)
 		end
 		if (trigger_field == 1 and tg > grok_delay_field) then
 			trigger_field = 0
-			shit_booster(shit,bone_id)
+			shit_booster(shit,bone_id,nil,skip_equipment_wear)
 		end
 	elseif string.find(draftman_sec,"mine") then
 		if shit.type == hit.chemical_burn or shit.type == hit.light_burn or shit.type == hit.burn then
@@ -841,13 +850,13 @@ function elemental_damage(draftman_sec, shit, bone_id, flags)
 			end
 			if (trigger_mine == 1 and tg > grok_delay_mine) then
 				trigger_mine = 0
-				shit_booster(shit,bone_id)
+				shit_booster(shit,bone_id,nil,skip_equipment_wear)
 			end
 		elseif shit.type == hit.shock then
-			shit_booster(shit,bone_id)
+			shit_booster(shit,bone_id,nil,skip_equipment_wear)
 		end
 	else
-		shit_booster(shit,bone_id)
+		shit_booster(shit,bone_id,nil,skip_equipment_wear)
 	end
 
 	flags.ret_value = false
@@ -869,6 +878,12 @@ local rad_damage = 10000
 local rad_trigger = 0
 
 function actor_on_before_hit(shit,bone_id, flags)
+	local skip_equipment_wear = shit.type == hit.chemical_burn
+		and shit.weapon_id == inverno_frost_weapon_id
+		and shit.draftsman and shit.draftsman:id() == db.actor:id()
+	if skip_equipment_wear then
+		shit.weapon_id = 0
+	end
 
 	local damage = 0
 	tg = time_global()
@@ -1034,7 +1049,7 @@ function actor_on_before_hit(shit,bone_id, flags)
 		end
 
 		if shit.type == hit.chemical_burn then
-			elemental_damage(shit.draftsman:section(), shit, bone_id, flags)
+			elemental_damage(shit.draftsman:section(), shit, bone_id, flags, skip_equipment_wear)
 			flags.ret_value = false
 		end
 
